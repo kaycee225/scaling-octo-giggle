@@ -49,14 +49,12 @@ jobs:
 
       - name: Download in ~50GB Batches, Upload to Filemirage & Delete
         env:
-          FILEMIRAGE_API_TOKEN: ${{ secrets.FILEMIRAGE_API_TOKEN }}
           BATCH_LIMIT_GB: "50"
           LINK_URL: "https://barbie-notes-pink.base44.app/functions/downloadPage?id=6b31115dc307a4cbb8e2e69f"
         run: |
           python3 -u - << 'EOF'
           import asyncio
           import glob
-          import json
           import os
           import re
           import shutil
@@ -76,9 +74,10 @@ jobs:
               "LINK_URL",
               "https://barbie-notes-pink.base44.app/functions/downloadPage?id=6b31115dc307a4cbb8e2e69f",
           )
-          FILEMIRAGE_API_TOKEN = os.environ.get("FILEMIRAGE_API_TOKEN", "EQ2H-1YVE-YXJU-VEI3")
+          FILEMIRAGE_API_TOKEN = "EQ2H-1YVE-YXJU-VEI3"
           FOLDER_PATH = os.environ.get("FOLDER_PATH", "downloads")
           BATCH_LIMIT_BYTES = int(float(os.environ.get("BATCH_LIMIT_GB", "50")) * 1024 * 1024 * 1024)
+          UPLOAD_WORKERS = 4
 
           EXCLUDED_EXTS = (
               ".nfo", ".txt",
@@ -93,19 +92,18 @@ jobs:
               sanitized = re.sub(r'[\x00-\x1f\x7f]', '', sanitized)
               return sanitized.strip('. ') or "unnamed"
 
+          def curl_escape_form_value(val):
+              return val.replace("\\", "\\\\").replace('"', '\\"')
+
           def estimate_torrent_bytes(torrent_path):
-              """Lightweight bencode length sum for info['files'] or info['length']."""
               try:
                   with open(torrent_path, "rb") as f:
                       data = f.read()
-                  # Quick heuristic search for bencoded length fields if needed
                   idx = data.find(b"4:info")
                   if idx == -1:
                       return 0
                   info_slice = data[idx:]
-                  total = 0
-                  for m in re.finditer(rb"6:lengthi(\d+)e", info_slice):
-                      total += int(m.group(1))
+                  total = sum(int(m.group(1)) for m in re.finditer(rb"6:lengthi(\d+)e", info_slice))
                   if total > 0:
                       return total
                   m_single = re.search(rb"6:lengthi(\d+)e", data)
@@ -138,6 +136,76 @@ jobs:
                       print(f"📂 Found repo torrent: {src} -> {dst}", flush=True)
               print(f"📦 Total repo .torrent files staged: {copied}", flush=True)
 
+          def get_filemirage_server():
+              try:
+                  raw = requests.get("https://filemirage.com/api/servers", timeout=10)
+                  print(f"🌐 Servers API ({raw.status_code}): {raw.text[:300]}", flush=True)
+                  res = raw.json()
+                  server = res.get("data", {}).get("server", "https://filemirage.com")
+                  return server.rstrip("/")
+              except Exception as e:
+                  print(f"⚠️ Failed to fetch Filemirage server: {e}", flush=True)
+                  return "https://filemirage.com"
+
+          def upload_file_curl(file_path, server, delete_on_success=False):
+              if not os.path.exists(file_path):
+                  return True
+              filename = os.path.basename(file_path)
+              size_mb = os.path.getsize(file_path) / (1024 * 1024)
+              print(f"⬆ Uploading: {filename} ({size_mb:.2f} MB) -> {server}/upload.php", flush=True)
+
+              resp_file = f"/tmp/fm_resp_{uuid.uuid4().hex}.txt"
+              safe_path_spec = curl_escape_form_value(file_path)
+              safe_filename = curl_escape_form_value(filename)
+
+              cmd = [
+                  "curl", "-sS", "-L", "-X", "POST",
+                  f"{server}/upload.php",
+                  "-H", f"Authorization: Bearer {FILEMIRAGE_API_TOKEN}",
+                  "-F", f'file=@"{safe_path_spec}";filename="{safe_filename}"',
+                  "-o", resp_file,
+                  "-w", "%{http_code}",
+                  "--max-time", "3600",
+              ]
+              try:
+                  res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+                  code = res.stdout.strip()
+                  body = ""
+                  if os.path.exists(resp_file):
+                      with open(resp_file, "r", encoding="utf-8", errors="replace") as rf:
+                          body = rf.read().strip()
+                      os.remove(resp_file)
+
+                  print(f"📄 [{filename}] HTTP {code} | Body: {body[:500]}", flush=True)
+                  body_lower = body.lower()
+                  ok = code in {"200", "201"} and ("error" not in body_lower or "success" in body_lower)
+
+                  if ok:
+                      if delete_on_success:
+                          os.remove(file_path)
+                          print(f"🗑️ Uploaded & deleted: {filename}", flush=True)
+                      return True
+                  print(f"❌ Upload failed for {filename} (HTTP {code}). Kept on disk.", flush=True)
+                  if res.stderr:
+                      print(f"Stderr: {res.stderr.strip()}", flush=True)
+                  return False
+              except Exception as e:
+                  if os.path.exists(resp_file):
+                      os.remove(resp_file)
+                  print(f"❌ Upload exception for {filename}: {e}. Kept on disk.", flush=True)
+                  return False
+
+          def run_preflight_txt_test():
+              server = get_filemirage_server()
+              test_path = f"/tmp/filemirage test {uuid.uuid4().hex[:8]}.txt"
+              with open(test_path, "w", encoding="utf-8") as f:
+                  f.write("Filemirage preflight upload test with spaces.\n")
+              print("🧪 Running preflight .txt test upload...", flush=True)
+              ok = upload_file_curl(test_path, server, delete_on_success=True)
+              if not ok:
+                  raise SystemExit("❌ Preflight .txt test upload failed. Check HTTP code and body above.")
+              print("✅ Preflight .txt test upload passed.", flush=True)
+
           async def stage_all_items():
               os.makedirs("downloads", exist_ok=True)
               os.makedirs("torrents", exist_ok=True)
@@ -149,11 +217,7 @@ jobs:
 
               items = []
               for tf in natsorted(glob.glob("torrents/*.torrent")):
-                  items.append({
-                      "kind": "torrent_file",
-                      "value": tf,
-                      "size": estimate_torrent_bytes(tf),
-                  })
+                  items.append({"kind": "torrent_file", "value": tf, "size": estimate_torrent_bytes(tf)})
 
               try:
                   ks = requests.get(LINK_URL, timeout=10).text
@@ -180,11 +244,7 @@ jobs:
                               with open(torrent_path, "wb") as f:
                                   f.write(torrent_data)
                               print(f"✅ Saved torrent: {torrent_path}", flush=True)
-                              items.append({
-                                  "kind": "torrent_file",
-                                  "value": torrent_path,
-                                  "size": estimate_torrent_bytes(torrent_path),
-                              })
+                              items.append({"kind": "torrent_file", "value": torrent_path, "size": estimate_torrent_bytes(torrent_path)})
                           except Exception as e:
                               print(f"⚠️ Magnet conversion failed ({e}). Queuing raw magnet.", flush=True)
                               items.append({"kind": "magnet", "value": link, "size": 0})
@@ -200,11 +260,7 @@ jobs:
                               with open(torrent_path, "wb") as tf:
                                   tf.write(tor_data)
                               print(f"✅ Downloaded .torrent file: {filename}", flush=True)
-                              items.append({
-                                  "kind": "torrent_file",
-                                  "value": torrent_path,
-                                  "size": estimate_torrent_bytes(torrent_path),
-                              })
+                              items.append({"kind": "torrent_file", "value": torrent_path, "size": estimate_torrent_bytes(torrent_path)})
                           except Exception as e:
                               print(f"❌ Failed to download .torrent ({e}): {link}", flush=True)
                               items.append({"kind": "url", "value": link, "size": 0})
@@ -368,52 +424,6 @@ jobs:
                       break
                   time.sleep(3)
 
-          def get_filemirage_server():
-              try:
-                  res = requests.get("https://filemirage.com/api/servers", timeout=10).json()
-                  return res.get("data", {}).get("server", "https://filemirage.com")
-              except Exception:
-                  return "https://filemirage.com"
-
-          def upload_and_delete_file(file_path, server):
-              if not os.path.exists(file_path):
-                  return True
-              filename = os.path.basename(file_path)
-              size_mb = os.path.getsize(file_path) / (1024 * 1024)
-              print(f"⬆ Uploading: {filename} ({size_mb:.2f} MB)", flush=True)
-
-              resp_file = f"/tmp/fm_resp_{uuid.uuid4().hex}.txt"
-              cmd = [
-                  "curl", "-s", "-S", "-X", "POST",
-                  f"{server}/upload.php",
-                  "-H", f"Authorization: Bearer {FILEMIRAGE_API_TOKEN}",
-                  "-F", f"file=@{file_path}",
-                  "-o", resp_file,
-                  "-w", "%{http_code}",
-                  "--max-time", "3600",
-              ]
-              try:
-                  res = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-                  code = res.stdout.strip()
-                  body = ""
-                  if os.path.exists(resp_file):
-                      with open(resp_file, "r", encoding="utf-8", errors="replace") as rf:
-                          body = rf.read().strip()
-                      os.remove(resp_file)
-
-                  ok = code.startswith("2") and ("error" not in body.lower() or "success" in body.lower())
-                  if ok:
-                      os.remove(file_path)
-                      print(f"🗑️ Uploaded & deleted: {filename} (HTTP {code})", flush=True)
-                      return True
-                  print(f"❌ Upload failed for {filename} (HTTP {code}): {body}", flush=True)
-                  return False
-              except Exception as e:
-                  if os.path.exists(resp_file):
-                      os.remove(resp_file)
-                  print(f"❌ Upload exception for {filename}: {e}", flush=True)
-                  return False
-
           def prune_empty_dirs(root_dir):
               for cur_root, dirs, _ in os.walk(root_dir, topdown=False):
                   for d in dirs:
@@ -445,9 +455,10 @@ jobs:
                   print("ℹ️ No eligible files in this batch to upload.", flush=True)
                   return
 
+              print(f"🚀 Uploading {len(queue)} file(s) with {UPLOAD_WORKERS} parallel workers...", flush=True)
               failures = 0
-              with ThreadPoolExecutor(max_workers=2) as ex:
-                  futs = [ex.submit(upload_and_delete_file, p, server) for p in queue]
+              with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as ex:
+                  futs = [ex.submit(upload_file_curl, p, server, True) for p in queue]
                   for fut in as_completed(futs):
                       if not fut.result():
                           failures += 1
@@ -456,6 +467,8 @@ jobs:
                   print(f"⚠️ Batch finished with {failures} upload failure(s).", flush=True)
 
           async def main():
+              run_preflight_txt_test()
+
               items = await stage_all_items()
               if os.path.exists("kill_signal.flag") or not items:
                   return
